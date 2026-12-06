@@ -1,15 +1,18 @@
-
 <?php
 
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Auth\RegisteredUserController;
 use App\Http\Controllers\Auth\AuthenticatedSessionController;
 use App\Http\Controllers\SimulationController;
+use App\Http\Controllers\MailboxController;
+use App\Exports\UsersExport;
+use App\Models\User;
+use Maatwebsite\Excel\Facades\Excel;
 
-// Shecurity landing page
+// ShecureInbox landing page
 Route::view('/', 'landing')->name('landing');
 
-// Shecurity account pages
+// ShecureInbox account pages
 Route::get('/login', function () {
     return view('auth.login');
 })->name('login');
@@ -53,3 +56,22 @@ Route::get('/simulation/results', [SimulationController::class, 'results'])
 
 Route::view('/security-check', 'security-check')
     ->name('security-check');
+
+// Admin-only: registered users list + Excel download
+Route::middleware(['auth', 'admin'])->group(function () {
+    Route::get('/admin/users', function () {
+        return view('admin.users', ['users' => User::orderBy('name')->get()]);
+    })->name('admin.users');
+
+    Route::get('/admin/users/export', function () {
+        return Excel::download(new UsersExport, 'shecureinbox-users.xlsx');
+    })->name('admin.users.export');
+});
+
+// Saved mailbox (messages are stored per signed-in user)
+Route::middleware('auth')->prefix('mailbox')->name('mailbox.')->group(function () {
+    Route::get('/messages', [MailboxController::class, 'index'])->name('index');
+    Route::post('/sync', [MailboxController::class, 'sync'])->name('sync');
+    Route::post('/send', [MailboxController::class, 'send'])->name('send');
+    Route::post('/draft', [MailboxController::class, 'draft'])->name('draft');
+});

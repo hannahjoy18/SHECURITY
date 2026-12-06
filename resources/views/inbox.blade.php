@@ -20,11 +20,17 @@
          data-login-url="{{ route('login') }}"
          data-logout-url="{{ route('logout') }}"
          data-opened-url="{{ route('simulation.email-opened') }}"
-         data-click-url="{{ route('simulation.link-clicked') }}"></div>
+         data-click-url="{{ route('simulation.link-clicked') }}"
+         data-mail-url="{{ auth()->check() ? route('mailbox.index') : '' }}"
+         data-sync-url="{{ auth()->check() ? route('mailbox.sync') : '' }}"
+         data-send-url="{{ auth()->check() ? route('mailbox.send') : '' }}"
+         data-draft-url="{{ auth()->check() ? route('mailbox.draft') : '' }}"></div>
     <script>
 @verbatim
 /* ShecureInbox training mailbox: plain JavaScript, no build step.
- * Mount point: <div id="mailbox-root" data-...></div>. Mail is stored per participant in localStorage. */
+ * Mount point: <div id="mailbox-root" data-...></div>.
+ * Signed-in users: mail is stored in the database through /mailbox/* (REMOTE mode).
+ * Guests: mail stays in localStorage. */
 (function () {
   'use strict';
   var root = document.getElementById('mailbox-root');
@@ -41,6 +47,11 @@
   var LOGIN_URL = D.loginUrl || '';
   var AUTHED = D.authed === '1';
   var CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  var MAIL_URL = D.mailUrl || '';
+  var SYNC_URL = D.syncUrl || '';
+  var SEND_URL = D.sendUrl || '';
+  var DRAFT_URL = D.draftUrl || '';
+  var REMOTE = AUTHED && !!MAIL_URL && !!SYNC_URL && !!SEND_URL && !!DRAFT_URL;
   var KEY = 'shecureinbox_mailbox_v2:' + ME;
   var MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
   var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -67,6 +78,7 @@
     reply: 'M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z',
     fwd: 'M12 8V4l8 8-8 8v-4H4V8z',
     close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+    archive: 'M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM12 17.5L6.5 12H10v-2h4v2h3.5L12 17.5zM5.12 5l.81-1h12l.94 1H5.12z',
     restore: 'M13 3a9 9 0 00-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.9 8.9 0 0013 21a9 9 0 000-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z'
   };
   function ico(n, s) {
@@ -121,9 +133,78 @@
     try { var r = JSON.parse(localStorage.getItem(KEY)); if (Array.isArray(r)) return r; } catch (e) {}
     return seed();
   }
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(mails)); } catch (e) {} }
+  var mails = REMOTE ? [] : load();
+  var loading = REMOTE, snap = {}, syncTimer = null, syncing = false, sending = false, fetching = false;
 
-  var mails = load();
+  // ---------- server storage (signed-in users) ----------
+  function api(method, url, body) {
+    var o = { method: method, credentials: 'same-origin',
+      headers: { 'X-CSRF-TOKEN': CSRF, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } };
+    if (body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+    return fetch(url, o).then(function (r) {
+      if (r.status === 401 || r.status === 419) { if (LOGIN_URL) window.location.assign(LOGIN_URL); throw new Error('auth'); }
+      if (!r.ok) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          var first = j.errors ? (j.errors[Object.keys(j.errors)[0]] || [])[0] : '';
+          var e = new Error(first || j.message || ('http ' + r.status)); e.status = r.status; e.detail = first || j.message || ''; throw e;
+        });
+      }
+      return r.json();
+    });
+  }
+  // what the server needs to know about a message; used to detect what changed
+  function sig(m) { return JSON.stringify([m.folder, m.prev || null, !!m.starred, !!m.read, m.snoozeUntil || null, m.date]); }
+  function resnap() { snap = {}; mails.forEach(function (m) { snap[m.id] = sig(m); }); }
+  function setMails(list) { mails = list; resnap(); }
+  function pending() {
+    return mails.some(function (m) { return snap[m.id] !== undefined && snap[m.id] !== sig(m); }) ||
+      Object.keys(snap).some(function (id) { return !byId(Number(id)); });
+  }
+
+  function save() {
+    if (!REMOTE) { try { localStorage.setItem(KEY, JSON.stringify(mails)); } catch (e) {} return; }
+    clearTimeout(syncTimer); syncTimer = setTimeout(sync, 250);
+  }
+  function sync() {
+    if (syncing) { syncTimer = setTimeout(sync, 400); return; }
+    var changes = [], deletes = [], seen = {}, sent = {};
+    mails.forEach(function (m) {
+      seen[m.id] = true;
+      if (snap[m.id] !== undefined && snap[m.id] !== sig(m)) {
+        sent[m.id] = sig(m);
+        changes.push({ id: m.id, folder: m.folder, prev: m.prev || null, starred: !!m.starred, read: !!m.read,
+          snoozeUntil: m.snoozeUntil || null, date: m.date });
+      }
+    });
+    Object.keys(snap).forEach(function (id) { if (!seen[id]) deletes.push(Number(id)); });
+    if (!changes.length && !deletes.length) return;
+    syncing = true;
+    api('POST', SYNC_URL, { changes: changes, deletes: deletes }).then(function () {
+      changes.forEach(function (c) { snap[c.id] = sent[c.id]; });
+      deletes.forEach(function (id) { delete snap[id]; });
+    }).catch(function () {
+      toast("Couldn't save your changes. Check your connection.");
+      clearTimeout(syncTimer); syncTimer = setTimeout(sync, 5000);
+    }).then(function () { syncing = false; });
+  }
+  function fetchMails() {
+    if (fetching) return Promise.resolve();
+    fetching = true;
+    return api('GET', MAIL_URL).then(function (d) {
+      var list = d.messages || [];
+      if (loading) { loading = false; setMails(list); render(); return; }
+      if (syncing || sending || pending()) return; // never overwrite changes that are still being saved
+      var known = {}; mails.forEach(function (m) { known[m.id] = 1; });
+      var fresh = list.filter(function (m) { return !known[m.id] && m.folder === 'inbox'; });
+      var same = list.length === mails.length && list.every(function (m) { var o = byId(m.id); return o && sig(o) === sig(m); });
+      if (same) return;
+      setMails(list);
+      if (openId && !byId(openId)) openId = null;
+      render();
+      if (fresh.length) toast('New message from ' + fresh[0].from);
+    }).then(function () { fetching = false; }, function (e) { fetching = false; throw e; });
+  }
+
   var folder = 'inbox', openId = null, query = '', compose = null, snoozeMenu = false;
   var showSim = false, acctOpen = false, toastTimer = null, sel = {}, openedLogged = false;
 
@@ -140,7 +221,7 @@
   }
   function fmtFull(ts) { return new Date(ts).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); }
   function byId(id) { for (var i = 0; i < mails.length; i++) if (mails[i].id === id) return mails[i]; return null; }
-  function label(key) { return FOLDERS.filter(function (f) { return f.key === key; })[0].label; }
+  function label(key) { var f = FOLDERS.filter(function (x) { return x.key === key; })[0]; return f ? f.label : (key === 'archive' ? 'Archived' : key); }
   function isSnoozed(m) { return m.snoozeUntil && m.snoozeUntil > Date.now(); }
   function initial(s) { return (String(s).trim().charAt(0) || '?').toUpperCase(); }
 
@@ -227,6 +308,7 @@
         '<button class="mb-ib" data-act="bulk" data-kind="read" title="Mark as read">' + ico('read') + '</button>' +
         '<button class="mb-ib" data-act="bulk" data-kind="unread" title="Mark as unread">' + ico('mailo') + '</button>' +
         (folder === 'spam' ? '' : '<button class="mb-ib" data-act="bulk" data-kind="spam" title="Report spam">' + ico('spam') + '</button>') +
+        (folder === 'inbox' ? '<button class="mb-ib" data-act="bulk" data-kind="archive" title="Archive">' + ico('archive') + '</button>' : '') +
         '<span class="mb-count">' + picked.length + ' selected</span>';
     } else {
       h += '<span class="mb-count">' + (list.length ? '1\u2013' + list.length + ' of ' + list.length : '') + '</span>';
@@ -235,7 +317,9 @@
     if (query) h += '<p class="mb-tip">Search results for "' + esc(query) + '" in ' + esc(label(folder)) + '</p>';
     if (folder === 'trash' && list.length)
       h += '<p class="mb-tip">Messages in Trash are deleted forever when you press delete.<button data-act="emptytrash">Empty Trash now</button></p>';
-    if (!list.length) {
+    if (loading) {
+      h += '<div class="mb-empty"><div>Loading your mail&hellip;</div></div>';
+    } else if (!list.length) {
       h += '<div class="mb-empty"><img src="' + esc(MARK) + '" alt=""><div>' + (query ? 'No messages matched your search.' : EMPTY[folder]) + '</div></div>';
     } else {
       h += '<ul class="mb-list">' + list.map(function (m) {
@@ -248,6 +332,7 @@
           (isSnoozed(m) ? '<span class="mb-pill">Snoozed ' + esc(fmt(m.snoozeUntil)) + '</span>' : '') +
           '<span class="mb-date">' + fmt(m.date) + '</span>' +
           '<span class="mb-ract">' +
+          (m.folder === 'inbox' ? '<button title="Archive" data-act="archive" data-id="' + m.id + '">' + ico('archive') + '</button>' : '') +
           '<button title="' + (m.folder === 'trash' ? 'Delete forever' : 'Delete') + '" data-act="del" data-id="' + m.id + '">' + ico('del') + '</button>' +
           '<button title="' + (m.read ? 'Mark as unread' : 'Mark as read') + '" data-act="toggleread" data-id="' + m.id + '">' + ico(m.read ? 'mailo' : 'read') + '</button>' +
           '</span></li>';
@@ -264,6 +349,8 @@
     } else {
       if (m.folder === 'spam') h += '<button class="mb-barbtn" data-act="notspam" data-id="' + m.id + '">Not spam</button>';
       else if (m.folder !== 'sent') h += '<button class="mb-ib" data-act="spam" data-id="' + m.id + '" title="Report spam">' + ico('spam') + '</button>';
+      if (m.folder === 'inbox') h += '<button class="mb-ib" data-act="archive" data-id="' + m.id + '" title="Archive">' + ico('archive') + '</button>';
+      else if (m.folder === 'archive') h += '<button class="mb-ib" data-act="unarchive" data-id="' + m.id + '" title="Move to Inbox">' + ico('inbox') + '</button>';
     }
     h += '<button class="mb-ib" data-act="del" data-id="' + m.id + '" title="' + (m.folder === 'trash' ? 'Delete forever' : 'Delete') + '">' + ico('del') + '</button>';
     if (m.folder !== 'trash') {
@@ -332,6 +419,19 @@
   function closeCompose() {
     if (!compose) return;
     var has = compose.to.trim() || compose.subject.trim() || compose.body.trim();
+    if (REMOTE) {
+      var c = compose; compose = null; renderCompose();
+      if (has) {
+        api('POST', DRAFT_URL, { id: c.id || null, to: c.to, subject: c.subject, body: c.body }).then(function (d) {
+          var dm = d.message;
+          mails = mails.filter(function (m) { return m.id !== dm.id; });
+          mails.unshift(dm); snap[dm.id] = sig(dm); render(); toast('Draft saved');
+        }).catch(function () { toast("Couldn't save the draft. Please try again."); });
+      } else if (c.id) {
+        mails = mails.filter(function (m) { return m.id !== c.id; }); save(); render();
+      }
+      return;
+    }
     if (has) {
       var draft = { id: compose.id || Date.now(), folder: 'drafts', from: 'Me', fromEmail: ME, to: compose.to,
         subject: compose.subject, body: compose.body.split('\n'), date: Date.now(), starred: false, read: true, snoozeUntil: null };
@@ -349,6 +449,20 @@
     if (!rec.length) return toast('Please specify at least one recipient.');
     for (var i = 0; i < rec.length; i++)
       if (!EMAIL_RE.test(rec[i])) return toast('"' + rec[i] + '" is not a valid email address.');
+    if (REMOTE) {
+      if (sending) return;
+      sending = true;
+      api('POST', SEND_URL, { id: compose.id || null, to: rec, subject: compose.subject.trim() || '(no subject)', body: compose.body })
+        .then(function (d) {
+          sending = false; setMails(d.messages || []); compose = null; renderCompose(); openId = null; render();
+          var u = d.undelivered || [];
+          toast(u.length ? 'Message sent. No ShecureInbox account for: ' + u.join(', ') : 'Message sent');
+        }).catch(function (err) {
+          sending = false;
+          toast("Message couldn't be sent" + (err && err.status ? ' (error ' + err.status + (err.detail ? ': ' + String(err.detail).slice(0, 140) : '') + ')' : '') + '. Please try again.');
+        });
+      return;
+    }
     var t = Date.now();
     var sent = { id: compose.id || t, folder: 'sent', from: 'Me', fromEmail: ME, to: rec.join(', '),
       subject: compose.subject.trim() || '(no subject)', body: compose.body.split('\n'), date: t, starred: false, read: true, snoozeUntil: null };
@@ -396,9 +510,10 @@
       if (kind === 'read') m.read = true;
       if (kind === 'unread') m.read = false;
       if (kind === 'spam') { m.prev = m.folder; m.folder = 'spam'; m.snoozeUntil = null; }
+      if (kind === 'archive') { m.prev = m.folder; m.folder = 'archive'; m.snoozeUntil = null; }
     });
     sel = {}; save(); render();
-    toast(kind === 'del' ? 'Conversations moved to Trash' : kind === 'spam' ? 'Reported as spam' : 'Updated');
+    toast(kind === 'del' ? 'Conversations moved to Trash' : kind === 'spam' ? 'Reported as spam' : kind === 'archive' ? 'Conversations archived' : 'Updated');
   }
 
   root.addEventListener('click', function (e) {
@@ -421,7 +536,10 @@
       case 'nav':
         folder = t.dataset.folder; openId = null; snoozeMenu = false; sel = {}; query = '';
         document.getElementById('mb-q').value = ''; elSide.classList.remove('open'); render(); break;
-      case 'refresh': renderMain(); toast('Mail refreshed'); break;
+      case 'refresh':
+        if (REMOTE) fetchMails().then(function () { renderMain(); toast('Mail refreshed'); }, function () { toast("Couldn't refresh. Check your connection."); });
+        else { renderMain(); toast('Mail refreshed'); }
+        break;
       case 'sel': if (sel[id]) delete sel[id]; else sel[id] = true; renderMain(); break;
       case 'selall':
         var list = visibleMails(), every = list.length > 0 && list.every(function (x) { return sel[x.id]; });
@@ -447,6 +565,8 @@
       case 'restore': patch(id, { folder: m.prev || 'inbox' }); openId = null; render(); toast('Conversation restored'); break;
       case 'spam': patch(id, { folder: 'spam', prev: m.folder, snoozeUntil: null }); openId = null; render(); toast('Reported as spam'); break;
       case 'notspam': patch(id, { folder: 'inbox' }); openId = null; render(); toast('Moved to Inbox'); break;
+      case 'archive': patch(id, { folder: 'archive', prev: m.folder, snoozeUntil: null }); openId = null; delete sel[id]; render(); toast('Conversation archived'); break;
+      case 'unarchive': patch(id, { folder: 'inbox' }); openId = null; render(); toast('Moved to Inbox'); break;
       case 'unread': patch(id, { read: false }); openId = null; render(); break;
       case 'emptytrash': mails = mails.filter(function (x) { return x.folder !== 'trash'; }); save(); render(); toast('Trash emptied'); break;
       case 'snoozemenu': snoozeMenu = !snoozeMenu; renderMain(); break;
@@ -488,8 +608,15 @@
     if (changed) { save(); render(); toast('A snoozed message is back in your Inbox'); }
   }, 5000);
 
+  // pick up mail sent to this account by other users
+  if (REMOTE) {
+    setInterval(function () { if (!document.hidden) fetchMails().catch(function () {}); }, 8000);
+    window.addEventListener('focus', function () { fetchMails().catch(function () {}); });
+  }
+
   renderAcct();
   render();
+  if (REMOTE) fetchMails().catch(function () { loading = false; render(); toast("Couldn't load your mail. Please reload the page."); });
 })();
 
 @endverbatim

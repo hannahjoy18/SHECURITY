@@ -51,6 +51,27 @@
                     <label for="email">Email address</label>
                 </div>
 
+                <div class="fld-row">
+                    <div class="fld">
+                        <input type="tel" id="contact_number" name="contact_number" placeholder=" " autocomplete="tel" value="{{ old('contact_number') }}" maxlength="30" required>
+                        <label for="contact_number">Contact number</label>
+                    </div>
+                    <div class="fld">
+                        <select id="gender" name="gender" required>
+                            <option value="" disabled {{ old('gender') ? '' : 'selected' }}></option>
+                            @foreach (['Male', 'Female', 'Other', 'Prefer not to say'] as $g)
+                                <option value="{{ $g }}" {{ old('gender') === $g ? 'selected' : '' }}>{{ $g }}</option>
+                            @endforeach
+                        </select>
+                        <label for="gender">Gender</label>
+                    </div>
+                </div>
+
+                <div class="fld">
+                    <textarea id="address" name="address" placeholder=" " autocomplete="street-address" maxlength="255" required>{{ old('address') }}</textarea>
+                    <label for="address">Address</label>
+                </div>
+
                 <div class="fld">
                     <input type="password" id="password" name="password" placeholder=" " autocomplete="new-password" required>
                     <label for="password">Password</label>
